@@ -1,7 +1,8 @@
+import Cairo from 'cairo';
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -14,6 +15,31 @@ const TEMP_MIN = 2500;
 const TEMP_MAX = 6500;
 // Each CLI call costs ~0.6 s, so slider moves are sent once they settle.
 const DEBOUNCE_MS = 300;
+const DAYLIGHT_INTERVAL_S = 300;
+const WHEEL_SIZE = 180;
+// Wheel radius as a fraction of half the drawing area, leaving room for the marker.
+const WHEEL_FILL = 0.92;
+const CONFIG_FILE = GLib.build_filenamev([GLib.get_user_config_dir(), 'smartbulb.json']);
+
+function hsvToRgb(h, s) {
+    const f = n => {
+        const k = (n + h / 60) % 6;
+        return 1 - s * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    return [f(5), f(3), f(1)];
+}
+
+function loadConfig() {
+    try {
+        return JSON.parse(new TextDecoder().decode(GLib.file_get_contents(CONFIG_FILE)[1]));
+    } catch {
+        return {};
+    }
+}
+
+function saveConfig(config) {
+    GLib.file_set_contents(CONFIG_FILE, JSON.stringify(config));
+}
 
 const BulbButton = GObject.registerClass(
 class BulbButton extends PanelMenu.Button {
@@ -23,24 +49,58 @@ class BulbButton extends PanelMenu.Button {
         this._queue = Promise.resolve();
         this._timeouts = new Map();
         this._syncing = false;
+        this._config = loadConfig();
+        this._color = null; // {hue, sat} while the bulb is in colour mode
+        this._picking = false;
 
         this._icon = new St.Icon({icon_name: 'display-brightness-symbolic', style_class: 'system-status-icon'});
         this.add_child(this._icon);
 
         this._switch = new PopupMenu.PopupSwitchMenuItem('Bulb', false);
-        this._switch.connect('toggled', (_item, on) => this._send(on ? 'on' : 'off'));
+        this._switch.connect('toggled', (_item, on) => {
+            this._send(on ? 'on' : 'off');
+            if (on && this._config.followDaylight)
+                this._send('daylight');
+        });
         this.menu.addMenuItem(this._switch);
+
+        this._follow = new PopupMenu.PopupSwitchMenuItem('Follow daylight', !!this._config.followDaylight);
+        this._follow.connect('toggled', (_item, on) => this._setFollow(on));
+        this.menu.addMenuItem(this._follow);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this._brightness = this._addSlider('Brightness', v => ['brightness', Math.max(1, Math.round(v * 100))]);
+        this._brightness = this._addSlider('Brightness', v => {
+            // Picking a brightness by hand overrides the schedule, like f.lux's "disable for now".
+            if (this._config.followDaylight)
+                this._setFollow(false);
+            return ['brightness', Math.max(1, Math.round(v * 100))];
+        });
         this._temp = this._addSlider('Temperature', v => ['temp', Math.round(TEMP_MIN + v * (TEMP_MAX - TEMP_MIN))]);
-        this._hue = this._addSlider('Colour', v => ['hue', Math.round(v * 359)]);
+        this._wheel = this._addWheel();
 
         this.menu.connect('open-state-changed', (_menu, open) => {
             if (open)
                 this._send('state');
         });
+        this._setFollow(!!this._config.followDaylight);
         this._send('state');
+    }
+
+    _setFollow(on) {
+        this._config.followDaylight = on;
+        saveConfig(this._config);
+        this._follow.setToggleState(on);
+        if (this._daylightTimer) {
+            GLib.source_remove(this._daylightTimer);
+            this._daylightTimer = null;
+        }
+        if (!on)
+            return;
+        this._send('daylight');
+        this._daylightTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, DAYLIGHT_INTERVAL_S, () => {
+            this._send('daylight');
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     _addSlider(label, toCommand) {
@@ -64,6 +124,82 @@ class BulbButton extends PanelMenu.Button {
         item.add_child(slider);
         this.menu.addMenuItem(item);
         return slider;
+    }
+
+    // Hue goes around the wheel, saturation from white in the centre to full at the rim.
+    _addWheel() {
+        const item = new PopupMenu.PopupBaseMenuItem({activate: false, can_focus: false});
+        const area = new St.DrawingArea({
+            width: WHEEL_SIZE, height: WHEEL_SIZE, reactive: true,
+            x_expand: true, x_align: Clutter.ActorAlign.CENTER,
+        });
+        area.accessible_name = 'Colour';
+        area.connect('repaint', a => this._drawWheel(a));
+        area.connect('button-press-event', (a, event) => {
+            this._picking = true;
+            this._pick(a, event);
+            return Clutter.EVENT_STOP;
+        });
+        area.connect('motion-event', (a, event) => {
+            if (this._picking)
+                this._pick(a, event);
+            return Clutter.EVENT_STOP;
+        });
+        const finish = (a, event) => {
+            if (!this._picking)
+                return Clutter.EVENT_PROPAGATE;
+            this._picking = false;
+            this._pick(a, event);
+            this._send('color', this._color.hue, this._color.sat);
+            return Clutter.EVENT_STOP;
+        };
+        area.connect('button-release-event', finish);
+        // Dragging off the wheel commits the last colour instead of leaving a pick half done.
+        area.connect('leave-event', finish);
+        item.add_child(area);
+        this.menu.addMenuItem(item);
+        return area;
+    }
+
+    _pick(area, event) {
+        const [x, y] = event.get_coords();
+        const [, lx, ly] = area.transform_stage_point(x, y);
+        const nx = (lx / area.width) * 2 - 1;
+        const ny = (ly / area.height) * 2 - 1;
+        const hue = Math.round(((Math.atan2(ny, nx) * 180) / Math.PI + 360) % 360);
+        const sat = Math.round(Math.min(1, Math.hypot(nx, ny) / WHEEL_FILL) * 100);
+        this._color = {hue, sat};
+        area.queue_repaint();
+    }
+
+    _drawWheel(area) {
+        const cr = area.get_context();
+        const [w, h] = area.get_surface_size();
+        const cx = w / 2, cy = h / 2, r = (Math.min(w, h) / 2) * WHEEL_FILL;
+        for (let deg = 0; deg < 360; deg++) {
+            const [red, green, blue] = hsvToRgb(deg, 1);
+            const gradient = new Cairo.RadialGradient(cx, cy, 0, cx, cy, r);
+            gradient.addColorStopRGB(0, 1, 1, 1);
+            gradient.addColorStopRGB(1, red, green, blue);
+            cr.setSource(gradient);
+            cr.moveTo(cx, cy);
+            // 1.5 deg wedges overlap slightly so no seams show between them.
+            cr.arc(cx, cy, r, (deg * Math.PI) / 180, ((deg + 1.5) * Math.PI) / 180);
+            cr.closePath();
+            cr.fill();
+        }
+        if (this._color) {
+            const a = (this._color.hue * Math.PI) / 180, d = (this._color.sat / 100) * r;
+            const mx = cx + Math.cos(a) * d, my = cy + Math.sin(a) * d, mr = w / 30;
+            cr.arc(mx, my, mr, 0, 2 * Math.PI);
+            cr.setSourceRGB(1, 1, 1);
+            cr.setLineWidth(mr / 2);
+            cr.strokePreserve();
+            cr.setSourceRGB(0.15, 0.15, 0.15);
+            cr.setLineWidth(mr / 5);
+            cr.stroke();
+        }
+        cr.$dispose();
     }
 
     // Commands run one at a time so a later one never lands before an earlier one.
@@ -95,8 +231,11 @@ class BulbButton extends PanelMenu.Button {
         this._brightness.value = s.brightness / 100;
         if (s.mode === 'white')
             this._temp.value = (s.temp - TEMP_MIN) / (TEMP_MAX - TEMP_MIN);
-        this._hue.value = s.hue / 359;
         this._syncing = false;
+        if (!this._picking) {
+            this._color = s.mode === 'color' ? {hue: s.hue, sat: s.sat} : null;
+            this._wheel.queue_repaint();
+        }
         this._icon.opacity = s.on ? 255 : 110;
     }
 
@@ -109,6 +248,8 @@ class BulbButton extends PanelMenu.Button {
     destroy() {
         this._timeouts.forEach(id => GLib.source_remove(id));
         this._timeouts.clear();
+        if (this._daylightTimer)
+            GLib.source_remove(this._daylightTimer);
         super.destroy();
     }
 });
