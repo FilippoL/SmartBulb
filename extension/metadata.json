@@ -1,0 +1,6 @@
+{
+  "uuid": "smartbulb@local",
+  "name": "Smart Bulb",
+  "description": "Top-bar control for the Tapo L530 bulb: power, brightness, colour temperature and colour.",
+  "shell-version": ["46"]
+}
