@@ -147,3 +147,7 @@ extension/
   extension.js       top-bar button, menu and colour wheel
 docs/                screenshots
 ```
+
+## License
+
+MIT, see `LICENSE`.
